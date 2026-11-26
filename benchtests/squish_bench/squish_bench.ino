@@ -18,18 +18,19 @@ using namespace etl::chrono_literals;
 
 static OkLoggingContext const OK_CONTEXT("squish_bench");
 
-static float constexpr STEP_ON_GAUSS = 2.0f;
-static float constexpr STEP_OFF_GAUSS = 1.0f;
 static float constexpr BASELINE_MIX = 0.001f;  // updated 10ms
+static float constexpr MOVE_G = 1.0f;
+static float constexpr STEP_ON_G = 2.0f;
+static float constexpr STEP_OFF_G = 1.0f;
+static auto constexpr STEP_RESET_TIME = 1_s;
 
 struct Squish {
   int reader;
   int channel;
-  float volts = -1.0f;
-  float gauss = -1.0f;
-  float baseline = -1.0f;
-  bool step = false;
-  steady_clock::time_point step_off_time = {};
+  float V = -1.0f;
+  float G = -1.0f;
+  float stable_G = -1.0f;
+  float base_G = -1.0f;
 };
 
 struct Reader {
@@ -46,11 +47,16 @@ static etl::array squishes{
   Squish{1, 0}, Squish{1, 1}, Squish{1, 2},
 };
 
-int vcc_reader = 1, vcc_channel = 3;
+int v_cpu_reader = 0, v_cpu_channel = 3;
+int v_adc_reader = 1, v_adc_channel = 3;
 
 static steady_clock::time_point last_loop_time = {};
 static steady_clock::time_point next_sensor_time = {};
 static steady_clock::time_point next_print_time = {};
+
+static steady_clock::time_point last_move_time = {};
+static steady_clock::time_point last_step_time = {};
+static bool step_active = false;
 
 void loop() {
   auto const loop_time = steady_clock::now();
@@ -69,54 +75,66 @@ void loop() {
     r.adc.startADCReading(MUX_BY_CHANNEL[r.active_channel], false);
   }
 
-  bool step_change = false;
   if (loop_time > next_sensor_time) {
     next_sensor_time = std::max(loop_time + 5_ms, next_sensor_time + 10_ms);
+    bool next_step_active = false;
     for (auto& sq : squishes) {
       auto const counts = readers[sq.reader].channels[sq.channel];
       if (counts < 0) continue;
-      sq.volts = counts * 187.5e-6f;
-      sq.gauss = std::abs(sq.volts - 1.65f) * (1.0f / 4.0e-3f);
-      if (sq.baseline < 0.0f) {
-        OK_NOTE("ADC%d.%d base init %.1fG", sq.reader, sq.channel, sq.gauss);
-        sq.baseline = sq.gauss;
+      sq.V = counts * 187.5e-6f;
+      sq.G = std::abs(sq.V - 1.65f) * (1.0f / 4.0e-3f);
+      if (sq.base_G < 0.0f || sq.stable_G < 0.0f) {
+        OK_NOTE("ADC%d.%d init %.1fG", sq.reader, sq.channel, sq.G);
+        sq.base_G = sq.stable_G = sq.G;
+        last_move_time = loop_time;
+      } else if (sq.G > sq.stable_G + MOVE_G) {
+        sq.stable_G = sq.G - 0.5f * MOVE_G;
+        last_move_time = loop_time;
+      } else if (sq.G < sq.stable_G - MOVE_G) {
+        sq.stable_G = sq.G + 0.5f * MOVE_G;
+        last_move_time = loop_time;
       }
-      if (sq.step && loop_time > sq.step_off_time + 10_s) {
-        OK_ERROR(
-          "ADC%d.%d step timeout (%.1fs) %.1fG", sq.reader, sq.channel,
-          raw_count<secf>(loop_time - sq.step_off_time), sq.gauss
-        );
-        sq.baseline = sq.gauss;
-      }
-      auto const step_offset = sq.step ? STEP_OFF_GAUSS : STEP_ON_GAUSS;
-      auto const step = sq.gauss >= sq.baseline + step_offset;
-      if (!step) {
-        auto constexpr f = BASELINE_MIX;
-        sq.baseline = (1.0f - f) * sq.baseline + f * sq.gauss;
-        sq.step_off_time = loop_time;
-      }
-      if (step != sq.step) {
-        sq.step = step;
-        step_change = true;
+
+      auto const step_offset_G = step_active ? STEP_OFF_G : STEP_ON_G;
+      next_step_active |= (sq.G > sq.base_G + step_offset_G);
+    }
+
+    if (next_step_active != step_active) {
+      if (next_step_active) last_step_time = loop_time;
+      step_active = next_step_active;
+    }
+
+    if (step_active && loop_time > last_move_time + STEP_RESET_TIME) {
+      OK_ERROR("step timeout");
+      for (auto& sq : squishes) sq.base_G = sq.G;
+      step_active = false;
+    }
+
+    if (!step_active) {
+      for (auto& sq : squishes) {
+        sq.base_G = (1.0f - BASELINE_MIX) * sq.base_G + BASELINE_MIX * sq.G;
       }
     }
   }
 
-  if (step_change || loop_time > next_print_time) {
+  if (loop_time > next_print_time) {
     next_print_time = loop_time + 100_ms;
 
     JsonDocument doc;
     doc["t"] = raw_count<secf>(loop_time);
-    doc["vcc"] = readers[vcc_reader].channels[vcc_channel] * 187.5e-6f;
+    doc["mt"] = raw_count<secf>(loop_time - last_move_time);
+    doc["sf"] = step_active;
+    doc["vcc_adc"] = readers[v_adc_reader].channels[v_adc_channel] * 187.5e-6f;
+    doc["vcc_cpu"] = readers[v_cpu_reader].channels[v_cpu_channel] * 187.5e-6f;
     auto sq_outs = doc["sq"].to<JsonArray>();
     for (auto& sq : squishes) {
       auto sq_out = sq_outs.add<JsonObject>();
-      if (sq.gauss >= 0.0f) {
-        sq_out["V"] = sq.volts;
-        sq_out["G"] = sq.gauss;
-        sq_out["bG"] = sq.baseline;
-        sq_out["dG"] = sq.gauss - sq.baseline;
-        sq_out["s"] = sq.step;
+      if (sq.G >= 0.0f) {
+        sq_out["V"] = sq.V;
+        sq_out["G"] = sq.G;
+        sq_out["sG"] = sq.stable_G;
+        sq_out["bG"] = sq.base_G;
+        sq_out["dG"] = sq.G - sq.base_G;
       }
     }
 
