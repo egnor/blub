@@ -35,8 +35,8 @@ FATAL_LINE_RX = re.compile(r"[\d.]+ 💥 ".encode())
 class RelayStatus(msgspec.Struct):
     """Published status of serial connection"""
 
-    host: str
-    pid: int
+    host: str = ""
+    pid: int = 0
     match: str = ""
     baud: int = 0
     connection_port: str | None = None
@@ -47,7 +47,14 @@ class RelayStatus(msgspec.Struct):
     message_count: dict[str, int] = {}
 
 
-relay_status = RelayStatus(host=os.uname().nodename, pid=os.getpid())
+class FoxConnection(msgspec.Struct):
+    server: foxglove.WebSocketServer | None = None
+    mcap: foxglove.mcap.MCAPWriter | None = None
+    nanos: int = 0
+    status: RelayStatus = msgspec.field(default_factory=RelayStatus)
+
+
+relay_log_channel = foxglove.channels.LogChannel("/relay_log")
 
 relay_status_channel = foxglove.Channel(
     "/relay_status",
@@ -59,17 +66,30 @@ relay_status_channel = foxglove.Channel(
     ),
 )
 
-relay_log_channel = foxglove.channels.LogChannel("/relay_log")
-
 message_channels: dict[str, foxglove.Channel] = {}
 
 
-def handle_line(
-    web_server: foxglove.WebSocketServer,
-    line_bytes: bytes,
+def update_time(fox: FoxConnection):
+    now_nanos = int(time.time() * 1e9)
+    fox.nanos = max(fox.nanos + 1, now_nanos)
+    fox.server.broadcast_time(fox.nanos) if fox.server else None
+
+
+def log_relay_status(
+    fox: FoxConnection,
+    message: str = "",
+    level: foxglove.StatusLevel = foxglove.StatusLevel.Info,
+    id: str | None = None,
 ):
-    relay_status.line_count += 1
-    log_ts = foxglove.messages.Timestamp.from_epoch_secs(time.time())
+    update_time(fox)
+    if message and fox.server:
+        status_json = msgspec.json.encode(fox.status)
+        relay_status_channel.log(status_json, log_time=fox.nanos)
+        fox.server.publish_status(message, level, id=id) if fox.server else None
+
+
+def handle_line(fox: FoxConnection, line_bytes: bytes):
+    fox.status.line_count += 1
     log_level: foxglove.messages.LogLevel | None = None
 
     line_bytes = line_bytes.strip()
@@ -80,18 +100,18 @@ def handle_line(
             json.loads(json_bytes)
         except ValueError as e:
             log_level = foxglove.messages.LogLevel.Error
-            web_server.publish_status(
+            fox.server.publish_status(
                 f"{e}: {line_bytes.decode(errors='replace')}",
                 foxglove.websocket.StatusLevel.Error,
                 id=f"message:{topic}",
-            )
+            ) if fox.server else None
 
-        counts = relay_status.message_count
+        counts = fox.status.message_count
         counts[topic] = counts.get(topic, 0) + 1
         if not (channel := message_channels.get(topic)):
             channel = foxglove.Channel(topic, message_encoding="json")
             message_channels[topic] = channel
-        channel.log(json_bytes)
+        channel.log(json_bytes, log_time=fox.nanos)
     elif FATAL_LINE_RX.match(line_bytes):
         log_level = foxglove.messages.LogLevel.Fatal
     elif ERROR_LINE_RX.match(line_bytes):
@@ -102,39 +122,37 @@ def handle_line(
         log_level = foxglove.messages.LogLevel.Info
 
     if log_level is not None:
-        t = line_bytes.decode(errors="replace")
-        m = foxglove.messages.Log(timestamp=log_ts, level=log_level, message=t)
-        relay_log_channel.log(m)
+        ts = foxglove.messages.Timestamp.from_epoch_secs(fox.nanos * 1e-9)
+        text = line_bytes.decode(errors="replace")
+        m = foxglove.messages.Log(timestamp=ts, level=log_level, message=text)
+        relay_log_channel.log(m, log_time=fox.nanos)
 
 
-def run_connection(
-    conn: ok_serial.SerialConnection,
-    web_server: foxglove.WebSocketServer,
-    mcap_writer: foxglove.mcap.MCAPWriter | None,
-):
+def run_connection(*, fox: FoxConnection, conn: ok_serial.SerialConnection):
     connect_mono = time.monotonic()
     status_pub_mono = 0
     writer_flush_mono = 0
-    relay_status.connection_port = conn.port_name
-    relay_status.connection_age = 0.0
-    logging.info("↔️ Relaying: %s @%d", conn.port_name, relay_status.baud)
+    fox.status.connection_port = conn.port_name
+    fox.status.connection_age = 0.0
+    logging.info("↔️ Relaying: %s @%d", conn.port_name, fox.status.baud)
 
     in_buffer = bytearray()
     while True:
         mono = time.monotonic()
         if mono >= status_pub_mono:
             status_pub_mono = mono + 0.5
-            relay_status.connection_age = mono - connect_mono
-            relay_status_channel.log(msgspec.json.encode(relay_status))
+            fox.status.connection_age = mono - connect_mono
+            log_relay_status(fox)
 
-        if mcap_writer and mono >= writer_flush_mono:
+        if fox.mcap and mono >= writer_flush_mono:
             writer_flush_mono = mono + 5.0
-            mcap_writer.flush()
+            fox.mcap.flush()
 
         in_read = conn.read_sync(timeout=0.5)
-        relay_status.byte_count += len(in_read)
+        update_time(fox)
+        fox.status.byte_count += len(in_read)
         while (newline_pos := in_read.find(b"\n")) >= 0:
-            handle_line(web_server, bytes(in_buffer + in_read[:newline_pos]))
+            handle_line(fox, bytes(in_buffer + in_read[:newline_pos]))
             in_buffer, in_read = bytearray(), in_read[newline_pos + 1 :]
         in_buffer += in_read
         del in_buffer[:-MAX_LINE_LENGTH]
@@ -142,15 +160,13 @@ def run_connection(
 
 def run_relay(
     *,
+    fox: FoxConnection,
     match: str,
     opts: ok_serial.SerialConnectionOptions,
-    web_server: foxglove.WebSocketServer,
-    mcap_writer: foxglove.mcap.MCAPWriter | None,
 ):
-    relay_status.match = match
-
-    relay_status_channel.log(msgspec.json.encode(relay_status))
-    web_server.publish_status(
+    fox.status.match = match
+    log_relay_status(
+        fox,
         f"Searching for serial: [{match}]",
         foxglove.websocket.StatusLevel.Info,
         id="search",
@@ -159,28 +175,28 @@ def run_relay(
     serial_mon = ok_serial.SerialConnectionMonitor(match, copts=opts)
     while True:
         while not (conn := serial_mon.connect_sync(timeout=0.5)):
-            relay_status_channel.log(msgspec.json.encode(relay_status))
-            web_server.publish_status(
+            log_relay_status(
+                fox,
                 f"Serial not found: [{match}] (retrying)",
                 foxglove.websocket.StatusLevel.Warning,
                 id="search",
             )
 
-        web_server.remove_status(["search", "error"])
+        fox.server.remove_status(["search", "error"]) if fox.server else None
         try:
-            run_connection(conn, web_server, mcap_writer)
+            run_connection(fox=fox, conn=conn)
         except ok_serial.SerialException as e:
-            relay_status.connection_port = None
-            relay_status.connection_age = None
-            relay_status.disconnect_count += 1
+            fox.status.connection_port = None
+            fox.status.connection_age = None
+            fox.status.disconnect_count += 1
             logging.error("Serial error: %s (retrying)", e)
-            relay_status_channel.log(msgspec.json.encode(relay_status))
-            web_server.publish_status(
+            log_relay_status(
+                fox,
                 f"Serial error: {e} (retrying)",
                 foxglove.websocket.StatusLevel.Error,
                 id="error",
             )
-            mcap_writer.flush() if mcap_writer else None
+            fox.mcap.flush() if fox.mcap else None
 
 
 def main():
@@ -198,23 +214,23 @@ def main():
     args = parser.parse_args()
 
     with contextlib.ExitStack() as exits:
-        listen_host = "" if args.public else "localhost"
-        web_server = foxglove.start_server(host=listen_host, port=args.port)
-        foxglove.start_sysinfo_publisher()
-        logging.info("🦊 Foxglove: %s", web_server.app_url())
+        fox = FoxConnection()
+        fox.status.host = os.uname().nodename
+        fox.status.pid = os.getpid()
+        fox.server = foxglove.start_server(
+            host="" if args.public else "localhost",
+            port=args.port,
+            capabilities=[foxglove.websocket.Capability.Time],
+        )
+        logging.info("🦊 Foxglove: %s", fox.server.app_url())
 
-        mcap_writer: foxglove.mcap.MCAPWriter | None = None
         if args.log:
             logging.info("📝 Logging: %s", args.log)
-            mcap_writer = exits.enter_context(foxglove.open_mcap(args.log))
+            fox.mcap = exits.enter_context(foxglove.open_mcap(args.log))
 
-        SerOpt = ok_serial.SerialConnectionOptions
-        run_relay(
-            match=args.serial,
-            opts=SerOpt(baud=args.baud, sharing="polite"),
-            web_server=web_server,
-            mcap_writer=mcap_writer,
-        )
+        foxglove.start_sysinfo_publisher()
+        so = ok_serial.SerialConnectionOptions(args.baud, sharing="polite")
+        run_relay(fox=fox, match=args.serial, opts=so)
 
 
 if __name__ == "__main__":
