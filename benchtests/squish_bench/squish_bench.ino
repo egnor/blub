@@ -18,11 +18,12 @@ using namespace etl::chrono_literals;
 
 static OkLoggingContext const OK_CONTEXT("squish_bench");
 
-static float constexpr BASELINE_MIX = 0.001f;  // updated 10ms
-static float constexpr MOVE_G = 1.0f;
+static float constexpr STABLE_MIX = 0.001f;  // updated 10ms
+static float constexpr STABLE_G = 0.5f;
 static float constexpr STEP_ON_G = 2.0f;
 static float constexpr STEP_OFF_G = 1.0f;
-static auto constexpr STEP_RESET_TIME = 1_s;
+static auto constexpr STEP_RESET_TIME = 60_s;
+static auto constexpr BASE_RESET_TIME = 1_s;
 
 struct Squish {
   int reader;
@@ -62,7 +63,7 @@ void loop() {
   auto const loop_time = steady_clock::now();
   if (last_loop_time > steady_clock::time_point{}) {
     auto const delay = loop_time - last_loop_time;
-    if (delay > 5_ms) OK_ERROR("loop time %lld ms", raw_count<millis64>(delay));
+    if (delay > 8_ms) OK_ERROR("loop time %lld ms", raw_count<millis64>(delay));
   }
   last_loop_time = loop_time;
 
@@ -87,12 +88,14 @@ void loop() {
         OK_NOTE("ADC%d.%d init %.1fG", sq.reader, sq.channel, sq.G);
         sq.base_G = sq.stable_G = sq.G;
         last_move_time = loop_time;
-      } else if (sq.G > sq.stable_G + MOVE_G) {
-        sq.stable_G = sq.G - 0.5f * MOVE_G;
+      } else if (sq.G > sq.stable_G + STABLE_G) {
+        sq.stable_G = sq.G - 0.5f * STABLE_G;
         last_move_time = loop_time;
-      } else if (sq.G < sq.stable_G - MOVE_G) {
-        sq.stable_G = sq.G + 0.5f * MOVE_G;
+      } else if (sq.G < sq.stable_G - STABLE_G) {
+        sq.stable_G = sq.G + 0.5f * STABLE_G;
         last_move_time = loop_time;
+      } else {
+        sq.stable_G = (1.0f - STABLE_MIX) * sq.stable_G + STABLE_MIX * sq.G;
       }
 
       auto const step_offset_G = step_active ? STEP_OFF_G : STEP_ON_G;
@@ -110,10 +113,8 @@ void loop() {
       step_active = false;
     }
 
-    if (!step_active) {
-      for (auto& sq : squishes) {
-        sq.base_G = (1.0f - BASELINE_MIX) * sq.base_G + BASELINE_MIX * sq.G;
-      }
+    if (!step_active && loop_time > last_move_time + BASE_RESET_TIME) {
+      for (auto& sq : squishes) sq.base_G = sq.stable_G;
     }
   }
 
