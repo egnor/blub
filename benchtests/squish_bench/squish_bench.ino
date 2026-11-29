@@ -18,19 +18,20 @@ using namespace etl::chrono_literals;
 
 static OkLoggingContext const OK_CONTEXT("squish_bench");
 
-static float constexpr STABLE_MIX = 0.001f;  // updated 10ms
-static float constexpr STABLE_G = 0.5f;
-static float constexpr STEP_ON_G = 2.0f;
-static float constexpr STEP_OFF_G = 1.0f;
-static auto constexpr STEP_RESET_TIME = 60_s;
-static auto constexpr BASE_RESET_TIME = 1_s;
+static float constexpr SMOOTH_MIX = 0.01f;  // updated 10ms
+static float constexpr BASE_MIX = 0.005f;   // updated 10ms
+static float constexpr MOVE_G = 0.5f;
+static float constexpr STEP_ON_G = 3.0f;
+static float constexpr STEP_OFF_G = 2.0f;
+static float constexpr STEP_OFF_FRAC = 0.5f;
+static auto constexpr STEP_RESET_TIME = 10_s;
 
 struct Squish {
   int reader;
   int channel;
   float V = -1.0f;
   float G = -1.0f;
-  float stable_G = -1.0f;
+  float smooth_G = -1.0f;
   float base_G = -1.0f;
 };
 
@@ -56,7 +57,9 @@ static steady_clock::time_point next_sensor_time = {};
 static steady_clock::time_point next_print_time = {};
 
 static steady_clock::time_point last_move_time = {};
-static steady_clock::time_point last_step_time = {};
+static float total_G = 0.0f;
+static float total_smooth_G = 0.0f;
+static float total_trigger_G = 0.0f;
 static bool step_active = false;
 
 void loop() {
@@ -78,43 +81,45 @@ void loop() {
 
   if (loop_time > next_sensor_time) {
     next_sensor_time = std::max(loop_time + 5_ms, next_sensor_time + 10_ms);
-    bool next_step_active = false;
+
+    total_G = total_smooth_G = 0.0f;
     for (auto& sq : squishes) {
       auto const counts = readers[sq.reader].channels[sq.channel];
       if (counts < 0) continue;
       sq.V = counts * 187.5e-6f;
       sq.G = std::abs(sq.V - 1.65f) * (1.0f / 4.0e-3f);
-      if (sq.base_G < 0.0f || sq.stable_G < 0.0f) {
+      if (sq.smooth_G < 0.0f || sq.base_G < 0.0f) {
         OK_NOTE("ADC%d.%d init %.1fG", sq.reader, sq.channel, sq.G);
-        sq.base_G = sq.stable_G = sq.G;
-        last_move_time = loop_time;
-      } else if (sq.G > sq.stable_G + STABLE_G) {
-        sq.stable_G = sq.G - 0.5f * STABLE_G;
-        last_move_time = loop_time;
-      } else if (sq.G < sq.stable_G - STABLE_G) {
-        sq.stable_G = sq.G + 0.5f * STABLE_G;
+        sq.smooth_G = sq.base_G = sq.G;
         last_move_time = loop_time;
       } else {
-        sq.stable_G = (1.0f - STABLE_MIX) * sq.stable_G + STABLE_MIX * sq.G;
+        sq.smooth_G = (1.0f - SMOOTH_MIX) * sq.smooth_G + SMOOTH_MIX * sq.G;
+        if (std::abs(sq.G - sq.smooth_G) > MOVE_G) {
+          last_move_time = loop_time;
+        }
       }
 
-      auto const step_offset_G = step_active ? STEP_OFF_G : STEP_ON_G;
-      next_step_active |= (sq.G > sq.base_G + step_offset_G);
+      total_G += std::max(0.0f, sq.G - sq.base_G);
+      total_smooth_G += std::max(0.0f, sq.smooth_G - sq.base_G);
     }
 
-    if (next_step_active != step_active) {
-      if (next_step_active) last_step_time = loop_time;
-      step_active = next_step_active;
+    if (step_active) {
+      total_trigger_G = std::max(STEP_OFF_G, STEP_OFF_FRAC * total_smooth_G);
+    } else {
+      total_trigger_G = STEP_ON_G;
     }
+    step_active = (total_G >= total_trigger_G);
 
     if (step_active && loop_time > last_move_time + STEP_RESET_TIME) {
       OK_ERROR("step timeout");
-      for (auto& sq : squishes) sq.base_G = sq.G;
+      for (auto& sq : squishes) sq.base_G = sq.smooth_G;
       step_active = false;
     }
 
-    if (!step_active && loop_time > last_move_time + BASE_RESET_TIME) {
-      for (auto& sq : squishes) sq.base_G = sq.stable_G;
+    if (!step_active) {
+      for (auto& sq : squishes)  {
+        sq.base_G = (1.0f - BASE_MIX) * sq.base_G + BASE_MIX * sq.G;
+      }
     }
   }
 
@@ -123,8 +128,11 @@ void loop() {
 
     JsonDocument doc;
     doc["t"] = raw_count<secf>(loop_time);
-    doc["mt"] = raw_count<secf>(loop_time - last_move_time);
+    doc["mf"] = (last_move_time >= loop_time - 100_ms);
     doc["sf"] = step_active;
+    doc["tG"] = total_G;
+    doc["tsG"] = total_smooth_G;
+    doc["ttG"] = total_trigger_G;
     doc["vcc_adc"] = readers[v_adc_reader].channels[v_adc_channel] * 187.5e-6f;
     doc["vcc_cpu"] = readers[v_cpu_reader].channels[v_cpu_channel] * 187.5e-6f;
     auto sq_outs = doc["sq"].to<JsonArray>();
@@ -133,9 +141,8 @@ void loop() {
       if (sq.G >= 0.0f) {
         sq_out["V"] = sq.V;
         sq_out["G"] = sq.G;
-        sq_out["sG"] = sq.stable_G;
+        sq_out["sG"] = sq.smooth_G;
         sq_out["bG"] = sq.base_G;
-        sq_out["dG"] = sq.G - sq.base_G;
       }
     }
 
